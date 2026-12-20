@@ -18,6 +18,7 @@ const CONFIG = {
     RANKING_HTML_PATH: path.join(process.cwd(), 'scripts', 'downloads', `Ranking_Tribunais_Medios-${formattedDate}.html`),
     RANKING_PDF_PATH: path.join(process.cwd(), 'scripts', 'downloads', `Ranking_Tribunais_Medios-${formattedDate}.pdf`),
     RANKING_JSON_PATH: path.join(process.cwd(), 'scripts', 'downloads', 'ranking_data.json'),
+    RESUMO_JSON_PATH: path.join(process.cwd(), 'scripts', 'downloads', 'resumo_tjmt.json'),
 };
 
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
@@ -32,7 +33,7 @@ async function sendMessageToTelegram(text) {
             text,
             parse_mode: 'HTML',
         });
-        console.log('Mensagem de ranking enviada com sucesso.');
+        console.log('Mensagem resumo enviada com sucesso.');
     } catch (err) {
         console.error('Erro ao enviar mensagem:', err.response?.data || err.message);
         throw err;
@@ -85,35 +86,33 @@ async function convertHtmlToPdf(htmlPath, pdfPath) {
     }
 }
 
-function buildRankingMessage(rankingData) {
-    const dateStr = `${String(today.getDate()).padStart(2, '0')}/${String(today.getMonth() + 1).padStart(2, '0')}/${today.getFullYear()}`;
-    const medals = ['🥇', '🥈', '🥉'];
+// Mensagem para os gestores: pontuação de/para do TJMT e o que mudou em cada item
+function buildResumoMessage(r) {
+    const esc = t => String(t ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const sinal = n => n > 0 ? `+${n}` : `${n}`;
+    const soma = lista => lista.reduce((s, d) => s + d.pontos, 0);
+    const linha = d => `• ${esc(d.item)}: ${esc(d.de)} → <b>${esc(d.para)}</b>${d.pontos ? ` (${sinal(d.pontos)} pts)` : ''}`;
+    const dif = r.pontosAtual - r.pontosAnterior;
+    const deData = r.dataAnterior ? ` (dados de ${r.dataAnterior})` : '';
+    const paraData = r.dataAtual ? ` (dados de ${r.dataAtual})` : '';
 
-    const moveIcon = (d) => d > 0 ? `▲${d}` : d < 0 ? `▼${Math.abs(d)}` : `—`;
-    const diffStr = (d) => d > 0 ? `+${d}` : `${d}`;
-
-    const rows = rankingData.map(r => {
-        const pos = r.rankAtual <= 3 ? medals[r.rankAtual - 1] : `#${r.rankAtual}`;
-        const isTJMT = r.trib === 'TJMT';
-        const name = isTJMT ? `<b>${r.trib} ◀</b>` : r.trib;
-        const diff = r.diff !== 0 ? ` ${diffStr(r.diff)}` : ' =';
-        const move = r.rankDiff !== 0 ? `  ${moveIcon(r.rankDiff)}` : '';
-        return `${pos} ${name}  <b>${r.atual}</b> pts${diff}${move}`;
-    }).join('\n');
-
-    const tjmt = rankingData.find(r => r.trib === 'TJMT');
-    const tjmtSummary = tjmt
-        ? `\n📍 <b>TJMT:</b>  ${tjmt.ant} → <b>${tjmt.atual} pts</b>  |  <b>${diffStr(tjmt.diff)} pts</b>  |  Pos: #${tjmt.rankAnt} → <b>#${tjmt.rankAtual}</b>`
-        : '';
-
-    return `🏆 <b>Ranking CNJ — Tribunais Médios</b>
-📅 <i>${dateStr}</i>
-──────────────────────────
-
-${rows}
-──────────────────────────${tjmtSummary}
-
-📎 Relatório completo em anexo.`;
+    const partes = [
+        `🏆 <b>Prêmio CNJ de Qualidade 2027 — TJMT</b>`,
+        ``,
+        `📊 <b>Pontuação</b>`,
+        `Antes: ${r.pontosAnterior} pts${deData}`,
+        `Hoje: <b>${r.pontosAtual} pts</b>${paraData}`,
+        dif !== 0 ? `Saldo: <b>${sinal(dif)} pts</b>` : `Saldo: sem alteração`,
+    ];
+    if (r.posicaoAnterior && r.posicaoAtual) {
+        partes.push(`Posição entre os tribunais médios: #${r.posicaoAnterior} → <b>#${r.posicaoAtual}</b>`);
+    }
+    if (r.ganhos.length) partes.push('', `✅ <b>Ganhamos ${sinal(soma(r.ganhos))} pts</b>`, ...r.ganhos.map(linha));
+    if (r.perdas.length) partes.push('', `❌ <b>Perdemos ${Math.abs(soma(r.perdas))} pts</b>`, ...r.perdas.map(linha));
+    if (r.outras.length) partes.push('', `ℹ️ <b>Outras mudanças</b> (sem efeito na pontuação)`, ...r.outras.map(linha));
+    if (!r.ganhos.length && !r.perdas.length && !r.outras.length) partes.push('', 'Sem mudanças nos itens do TJMT (mudaram outros tribunais).');
+    partes.push('', '📎 Ranking e planilhas em anexo.');
+    return partes.join('\n');
 }
 
 // --- MAIN EXECUTION ---
@@ -133,13 +132,12 @@ ${rows}
         // 1. Convert HTML → PDF
         await convertHtmlToPdf(CONFIG.RANKING_HTML_PATH, CONFIG.RANKING_PDF_PATH);
 
-        // 2. Send formatted ranking message
-        if (fs.existsSync(CONFIG.RANKING_JSON_PATH)) {
-            const rankingData = JSON.parse(fs.readFileSync(CONFIG.RANKING_JSON_PATH, 'utf8'));
-            const message = buildRankingMessage(rankingData);
-            await sendMessageToTelegram(message);
+        // 2. Mensagem resumo do TJMT (pontuação de/para e itens que mudaram)
+        if (fs.existsSync(CONFIG.RESUMO_JSON_PATH)) {
+            const resumo = JSON.parse(fs.readFileSync(CONFIG.RESUMO_JSON_PATH, 'utf8'));
+            await sendMessageToTelegram(buildResumoMessage(resumo));
         } else {
-            console.log('ranking_data.json não encontrado, pulando mensagem formatada.');
+            console.log('resumo_tjmt.json não encontrado, pulando mensagem formatada.');
         }
 
         // 3. Send files

@@ -21,6 +21,7 @@ const CONFIG = {
     TJMT_XLSX_PATH: path.join(process.cwd(), 'scripts', 'downloads', `PrêmioTJMT-${formattedDate}.xlsx`),
     RANKING_HTML_PATH: path.join(process.cwd(), 'scripts', 'downloads', `Ranking_Tribunais_Medios-${formattedDate}.html`),
     RANKING_JSON_PATH: path.join(process.cwd(), 'scripts', 'downloads', 'ranking_data.json'),
+    RESUMO_JSON_PATH: path.join(process.cwd(), 'scripts', 'downloads', 'resumo_tjmt.json'),
     TRIBUNAIS_MEDIOS: ['TJSC', 'TJGO', 'TJPE', 'TJDFT', 'TJCE', 'TJMT', 'TJPA', 'TJMA', 'TJES'],
     RAMO: 'Justiça Estadual',
     ARTIGO: 12,
@@ -194,6 +195,9 @@ function montarTabela({ texto, tabelas }) {
     const ramoDe = new Map(pontuacao.linhas.map(r => [r['Tribunal'], r['Ramo']]));
     const pontosSite = new Map(pontuacao.linhas.map(r => [r['Tribunal'], r['Pontos']]));
 
+    // Data em que o CNJ processou os dados ("Dados processados em 09/12/2026")
+    const dataDados = (texto.match(/Dados processados em (\d{2}\/\d{2}\/\d{4})/) || [])[1] || '';
+
     const linhas = [];
     for (const linhaMatriz of matriz.linhas) {
         const tribunal = linhaMatriz['Tribunal'];
@@ -215,7 +219,8 @@ function montarTabela({ texto, tabelas }) {
                 'Situação': SITUACOES[situacao] || situacao,
                 'Válidos': detalhe?.['Válidos'] ?? '',
                 'Inconsistentes': detalhe?.['Inconsistentes'] ?? '',
-                'Total': detalhe?.['Total'] ?? ''
+                'Total': detalhe?.['Total'] ?? '',
+                'Dados de': dataDados
             });
         }
     }
@@ -310,7 +315,8 @@ function handleDetectedDifferences(differences, currentData, previousData) {
 
     fs.writeFileSync(CONFIG.FLAG_FILE, 'HAS_CHANGES=1');
     console.log(`🚩 Arquivo de flag criado/atualizado: ${CONFIG.FLAG_FILE}`);
-    generateRankingHtml(currentData, previousData);
+    const rankingData = generateRankingHtml(currentData, previousData);
+    gerarResumoTjmt(tjmtDifferences, currentData, previousData, rankingData);
 
     console.log('✅ Diferenças detectadas e salvas.');
 }
@@ -378,6 +384,36 @@ function generateRankingHtml(currentData, previousData) {
     console.log('Ranking JSON salvo em: ' + CONFIG.RANKING_JSON_PATH);
     fs.writeFileSync(CONFIG.RANKING_HTML_PATH, html, 'utf8');
     console.log('Ranking HTML de Tribunais Medios salvo em: ' + CONFIG.RANKING_HTML_PATH);
+    return rankingData;
+}
+
+/**
+ * Resumo do TJMT para a mensagem do Telegram: pontuação de/para, itens que ganharam,
+ * que perderam e mudanças de percentual sem efeito na pontuação.
+ */
+function gerarResumoTjmt(tjmtDifferences, currentData, previousData, rankingData) {
+    const total = dados => dados.filter(r => r['Tribunal'] === CONFIG.TJMT_IDENTIFIER)
+        .reduce((s, r) => s + (Number(r['Pontuação']) || 0), 0);
+    const item = d => ({
+        item: String(d['Requisito (Atual)'] !== 'Não encontrado' ? d['Requisito (Atual)'] : d['Requisito (Ant)']).replace(/^\d+\)\s*/, ''),
+        de: d['Resultado (Ant)'],
+        para: d['Resultado (Atual)'],
+        pontos: Number(d['Diferença']) || 0
+    });
+    const tjmt = rankingData.find(r => r.trib === CONFIG.TJMT_IDENTIFIER);
+    const resumo = {
+        dataAnterior: previousData[0]?.['Dados de'] || '',
+        dataAtual: currentData[0]?.['Dados de'] || '',
+        pontosAnterior: total(previousData),
+        pontosAtual: total(currentData),
+        posicaoAnterior: tjmt?.rankAnt,
+        posicaoAtual: tjmt?.rankAtual,
+        ganhos: tjmtDifferences.map(item).filter(d => d.pontos > 0),
+        perdas: tjmtDifferences.map(item).filter(d => d.pontos < 0),
+        outras: tjmtDifferences.map(item).filter(d => d.pontos === 0)
+    };
+    fs.writeFileSync(CONFIG.RESUMO_JSON_PATH, JSON.stringify(resumo, null, 2), 'utf8');
+    console.log('Resumo do TJMT salvo em: ' + CONFIG.RESUMO_JSON_PATH);
 }
 
 
