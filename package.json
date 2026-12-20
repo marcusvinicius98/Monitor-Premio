@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "type": "commonjs",
   "dependencies": {
+    "apache-arrow": "^21.0.0",
     "axios": "^1.7.0",
     "form-data": "^4.0.0",
     "puppeteer": "^22.0.0",

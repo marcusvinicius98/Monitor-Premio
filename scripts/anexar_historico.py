@@ -17,8 +17,9 @@ import re
 
 import pandas as pd
 
-CSV = "data/historico_premio_geral.csv"
-PARQUET = "data/historico_premio_geral.parquet"
+# Prêmio 2027 (painel de saneamento, Art. 12) em arquivo próprio; o de 2026 fica em historico_premio_geral.*
+CSV = "data/historico_premio_2027.csv"
+PARQUET = "data/historico_premio_2027.parquet"
 PADRAO = "scripts/downloads/Pr*mioGeral-*.xlsx"
 COLUNAS = ["Tribunal", "Artigo", "Alínea", "Requisito", "Resultado Referência", "Valor", "Resultado", "Pontuação"]
 
@@ -47,7 +48,9 @@ def assinatura(df):
     return hashlib.sha256(texto.encode("utf-8")).hexdigest()
 
 
-# 2) Compara com a última versão registrada
+# 2) Compara com a última versão registrada (primeira execução: cria o CSV só com o cabeçalho)
+if not os.path.exists(CSV):
+    pd.DataFrame(columns=["data_arquivo", "snapshot_utc", "run_id"] + COLUNAS).to_csv(CSV, index=False, encoding="utf-8")
 historico = pd.read_csv(CSV, dtype=str)
 historico["snapshot_utc"] = historico["snapshot_utc"].fillna("")
 ultima_data = historico["data_arquivo"].max()
@@ -55,7 +58,7 @@ da_ultima_data = historico[historico["data_arquivo"] == ultima_data]
 ultimo_snap = da_ultima_data["snapshot_utc"].max()
 ultima_versao = da_ultima_data[da_ultima_data["snapshot_utc"] == ultimo_snap]
 
-if assinatura(nova) == assinatura(ultima_versao):
+if len(ultima_versao) and assinatura(nova) == assinatura(ultima_versao):
     print(f"Sem mudança em relação à última versão registrada ({ultima_data}); nada a registrar.")
     raise SystemExit(0)
 

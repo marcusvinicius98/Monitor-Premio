@@ -2,13 +2,15 @@ const puppeteer = require('puppeteer');
 const fs = require('fs');
 const path = require('path');
 const XLSX = require('xlsx');
+const { tableFromIPC } = require('apache-arrow');
 
 // --- CONFIGURATION ---
 const today = new Date();
 const formattedDate = `${String(today.getDate()).padStart(2, '0')}-${String(today.getMonth() + 1).padStart(2, '0')}-${today.getFullYear()}`;
 
 const CONFIG = {
-    URL: 'https://paineisanalytics.cnj.jus.br/single/?appid=b532a1c7-3028-4041-80e2-9620527bd3fa&sheet=fb006575-35ca-4ccd-928c-368edd2045ba',
+    // Painel de Saneamento do Prêmio CNJ de Qualidade 2027 (app Streamlit, Art. 12)
+    URL: 'https://premio-cnj-de-qualidade.cnj.jus.br/saneamento/',
     DOWNLOAD_DIR: path.join(process.cwd(), 'scripts', 'downloads'),
     XLSX_PATH: path.join(process.cwd(), 'scripts', 'downloads', 'tabela_atual.xlsx'),
     PREV_XLSX_PATH: path.join(process.cwd(), 'scripts', 'downloads', 'prev_tabela.xlsx'),
@@ -20,35 +22,29 @@ const CONFIG = {
     RANKING_HTML_PATH: path.join(process.cwd(), 'scripts', 'downloads', `Ranking_Tribunais_Medios-${formattedDate}.html`),
     RANKING_JSON_PATH: path.join(process.cwd(), 'scripts', 'downloads', 'ranking_data.json'),
     TRIBUNAIS_MEDIOS: ['TJSC', 'TJGO', 'TJPE', 'TJDFT', 'TJCE', 'TJMT', 'TJPA', 'TJMA', 'TJES'],
-    PAGE_TIMEOUT: 90000,
-    DOWNLOAD_TIMEOUT_MS: 30000,
-    DOWNLOAD_CHECK_INTERVAL_MS: 1000,
-    TABLE_INDICATOR_TEXT: 'Tabela com os Indicadores Relacionados à Pontua',
-    DOWNLOAD_BUTTON_TEXT: 'Download da Tabela',
-    DOWNLOAD_BUTTON_SELECTOR: 'div.btn.btn-primary',
-    DOWNLOAD_BUTTON_SPAN_SELECTOR: 'span.ng-binding',
+    RAMO: 'Justiça Estadual',
+    ARTIGO: 12,
+    PAGE_TIMEOUT: 120000,
     KEY_COLUMNS_FOR_DIFF: ['Tribunal', 'Requisito'],
-    VALUE_COLUMNS_FOR_DIFF: ['Pontuação', 'Resultado'],
+    VALUE_COLUMNS_FOR_DIFF: ['Pontuação', 'Resultado', 'Situação'],
     TJMT_IDENTIFIER: 'TJMT'
+};
+
+// Rótulos da matriz "Situação dos tribunais em cada item"
+const SITUACOES = {
+    atende: 'Atende',
+    nao_atende: 'Não atende',
+    sem_dados: 'Sem dados',
+    nao_se_aplica: 'Não se aplica',
+    pendente: 'Pendente'
 };
 
 // --- UTILITY FUNCTIONS ---
 
-/**
- * Pauses execution for a specified number of milliseconds.
- * @param {number} ms - The number of milliseconds to sleep.
- * @returns {Promise<void>}
- */
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-/**
- * Converts an array of objects to a map, using specified key columns to generate a unique key.
- * @param {Array<Object>} data - The array of data objects.
- * @param {Array<string>} keyCols - The column names to use for generating the map key.
- * @returns {Map<string, Object>}
- */
 function toMapByKey(data, keyCols) {
   const map = new Map();
   for (const row of data) {
@@ -58,22 +54,11 @@ function toMapByKey(data, keyCols) {
   return map;
 }
 
-/**
- * Reads an XLSX file and returns the data from the first sheet as JSON.
- * @param {string} filePath - The path to the XLSX file.
- * @returns {Array<Object>}
- */
 function readXlsxSheet(filePath) {
     const workbook = XLSX.readFile(filePath);
     return XLSX.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]]);
 }
 
-/**
- * Writes data to an XLSX file.
- * @param {string} filePath - The path to the XLSX file to be created.
- * @param {Array<Object>} data - The data to write.
- * @param {string} sheetName - The name of the sheet.
- */
 function writeXlsxFile(filePath, data, sheetName) {
     const worksheet = XLSX.utils.json_to_sheet(data);
     const workbook = XLSX.utils.book_new();
@@ -81,234 +66,30 @@ function writeXlsxFile(filePath, data, sheetName) {
     XLSX.writeFile(workbook, filePath);
 }
 
+// "297.918.016" -> 297918016
+function parseNumeroBR(texto) {
+    return Number(String(texto).replace(/\./g, ''));
+}
+
+// Tabela Arrow (base64) -> array de objetos, com BigInt convertido para Number
+function arrowParaLinhas(b64) {
+    const tabela = tableFromIPC(Buffer.from(b64, 'base64'));
+    const colunas = tabela.schema.fields.map(f => f.name);
+    const linhas = [];
+    for (let i = 0; i < tabela.numRows; i++) {
+        const linha = {};
+        for (const col of colunas) {
+            const v = tabela.getChild(col).get(i);
+            linha[col] = typeof v === 'bigint' ? Number(v) : v;
+        }
+        linhas.push(linha);
+    }
+    return { colunas, linhas };
+}
+
 
 // --- PUPPETEER HELPER FUNCTIONS ---
 
-/**
- * Scrolls the page to the bottom to ensure all dynamic content is loaded.
- * @param {import('puppeteer').Page} page - The Puppeteer page object.
- */
-async function autoScroll(page) {
-  console.log('Rolando a página...');
-  await page.evaluate(async () => {
-    await new Promise((resolve) => {
-      let totalHeight = 0;
-      const distance = 100;
-      const timer = setInterval(() => {
-        const scrollHeight = document.body.scrollHeight;
-        window.scrollBy(0, distance);
-        totalHeight += distance;
-        if (totalHeight >= scrollHeight) {
-          clearInterval(timer);
-          resolve();
-        }
-      }, 100);
-    });
-  });
-}
-
-/**
- * Selects "Estadual" in the "Ramo" filter.
- * @param {import('puppeteer').Page} page - The Puppeteer page object.
- */
-async function selectRamoEstadual(page) {
-    try {
-        console.log('🔍 Procurando pelo filtro "Ramo"...');
-        
-        // Wait for the Ramo filter to be visible
-        await page.waitForFunction(
-            () => {
-                const elements = Array.from(document.querySelectorAll('h6[aria-label="Ramo"]'));
-                return elements.length > 0;
-            },
-            { timeout: CONFIG.PAGE_TIMEOUT }
-        );
-        
-        console.log('✅ Filtro "Ramo" encontrado. Clicando para abrir...');
-        
-        // Click on the collapsed Ramo filter to open the popover
-        await page.evaluate(() => {
-            const ramoContainer = document.querySelector('[data-testid="collapsed-title-Ramo"]');
-            if (ramoContainer) {
-                ramoContainer.click();
-                return true;
-            }
-            return false;
-        });
-        
-        console.log('⏳ Aguardando popover abrir...');
-        await sleep(2000);
-        
-        // Wait for the popover to appear
-        await page.waitForFunction(
-            () => {
-                const popover = document.querySelector('.MuiPopover-paper[tabindex="-1"]');
-                return popover && popover.style.opacity === '1';
-            },
-            { timeout: CONFIG.PAGE_TIMEOUT }
-        );
-        
-        console.log('✅ Popover aberto. Procurando pela opção "Estadual"...');
-        
-        // Wait for "Estadual" option to be visible
-        await page.waitForFunction(
-            () => {
-                const rows = Array.from(document.querySelectorAll('[role="row"]'));
-                return rows.some(row => {
-                    const label = row.getAttribute('aria-label');
-                    return label && label.includes('Estadual');
-                });
-            },
-            { timeout: CONFIG.PAGE_TIMEOUT }
-        );
-        
-        console.log('✅ Opção "Estadual" encontrada. Tentando clicar...');
-        
-        // Find the row selector for "Estadual" (not "Militar Estadual")
-        const estadualSelector = await page.evaluate(() => {
-            const rows = Array.from(document.querySelectorAll('[role="row"]'));
-            
-            for (let i = 0; i < rows.length; i++) {
-                const row = rows[i];
-                const spans = row.querySelectorAll('span');
-                const texts = Array.from(spans).map(s => s.textContent.trim());
-                
-                // Must have "Estadual" but not "Militar"
-                const hasEstadual = texts.some(text => text === 'Estadual');
-                const hasMilitar = texts.some(text => text.includes('Militar'));
-                
-                if (hasEstadual && !hasMilitar) {
-                    // Generate unique selector for this specific row
-                    const ariaLabel = row.getAttribute('aria-label');
-                    if (ariaLabel) {
-                        return `[role="row"][aria-label="${ariaLabel}"]`;
-                    }
-                    // Fallback: use data-n attribute
-                    const dataN = row.getAttribute('data-n');
-                    if (dataN) {
-                        return `[role="row"][data-n="${dataN}"]`;
-                    }
-                }
-            }
-            
-            // Return all available options for debugging
-            const allOptions = rows.map(r => {
-                const spans = r.querySelectorAll('span');
-                const label = r.getAttribute('aria-label');
-                return { label, texts: Array.from(spans).map(s => s.textContent.trim()) };
-            }).filter(o => o.texts.length > 0);
-            
-            return { error: 'not_found', options: allOptions };
-        });
-        
-        if (typeof estadualSelector === 'object' && estadualSelector.error) {
-            console.error('❌ Não foi possível encontrar "Estadual"');
-            console.error('Debug - Opções:', JSON.stringify(estadualSelector.options, null, 2));
-            throw new Error('Opção "Estadual" não encontrada');
-        }
-        
-        console.log(`✅ Seletor encontrado: ${estadualSelector}`);
-        console.log('🖱️  Clicando usando page.click() nativo do Puppeteer...');
-        
-        // Use Puppeteer's native click - this triggers proper browser events
-        await page.click(estadualSelector);
-        
-        console.log('✅ Clique executado!');
-        
-        console.log('⏳ Aguardando seleção...');
-        await sleep(2000);
-        
-        // Verify the selection was applied
-        console.log('🔍 Verificando se "Estadual" foi realmente selecionado...');
-        const isSelected = await page.evaluate(() => {
-            const rows = Array.from(document.querySelectorAll('[role="row"]'));
-            const estadualRow = rows.find(row => {
-                const spans = row.querySelectorAll('span');
-                const texts = Array.from(spans).map(s => s.textContent.trim());
-                return texts.some(text => text === 'Estadual') && 
-                       !texts.some(text => text.includes('Militar'));
-            });
-            
-            if (estadualRow) {
-                const selected = estadualRow.getAttribute('aria-selected') === 'true';
-                const hasCheckIcon = estadualRow.querySelector('svg') !== null;
-                return { selected, hasCheckIcon, found: true };
-            }
-            return { selected: false, hasCheckIcon: false, found: false };
-        });
-        
-        console.log(`   Resultado: ${JSON.stringify(isSelected)}`);
-        
-        if (!isSelected.selected && !isSelected.hasCheckIcon) {
-            console.warn('⚠️ AVISO: "Estadual" pode não estar selecionado!');
-            // Try clicking again
-            console.log('🔄 Tentando clicar novamente...');
-            await page.evaluate(() => {
-                const rows = Array.from(document.querySelectorAll('[role="row"]'));
-                const estadualRow = rows.find(row => {
-                    const spans = row.querySelectorAll('span');
-                    const texts = Array.from(spans).map(s => s.textContent.trim());
-                    return texts.some(text => text === 'Estadual') && 
-                           !texts.some(text => text.includes('Militar'));
-                });
-                if (estadualRow) {
-                    estadualRow.click();
-                    // Force focus and click
-                    estadualRow.focus();
-                    estadualRow.click();
-                }
-            });
-            await sleep(1000);
-        } else {
-            console.log('✅ "Estadual" confirmado como selecionado!');
-        }
-        
-        console.log('✅ Procurando botão de confirmar...');
-        
-        // Wait for and click the confirm button
-        await page.waitForSelector('[data-testid="actions-toolbar-confirm"]', { 
-            visible: true, 
-            timeout: CONFIG.PAGE_TIMEOUT 
-        });
-        
-        console.log('✅ Botão de confirmar encontrado. Clicando...');
-        
-        await page.click('[data-testid="actions-toolbar-confirm"]');
-        
-        console.log('⏳ Aguardando aplicação do filtro...');
-        await sleep(3000);
-        
-        // Wait for the popover to close
-        await page.waitForFunction(
-            () => {
-                const popover = document.querySelector('.MuiPopover-paper[tabindex="-1"]');
-                return !popover || popover.style.opacity !== '1';
-            },
-            { timeout: CONFIG.PAGE_TIMEOUT }
-        );
-        
-        console.log('✅ Filtro "Estadual" aplicado com sucesso!');
-        
-        // Take a screenshot after filter applied
-        await page.screenshot({ 
-            path: path.join(CONFIG.DOWNLOAD_DIR, 'screenshot_after_filter.png'), 
-            fullPage: true 
-        });
-        
-    } catch (error) {
-        console.error('❌ Erro ao tentar selecionar "Estadual" no filtro "Ramo":', error.message);
-        // Take a screenshot for debugging
-        await page.screenshot({ 
-            path: path.join(CONFIG.DOWNLOAD_DIR, 'error_ramo_filter.png'), 
-            fullPage: true 
-        });
-        throw error;
-    }
-}
-
-/**
- * Sets up download directories.
- */
 function setupDirectories() {
     if (!fs.existsSync(CONFIG.DOWNLOAD_DIR)) {
         console.log(`Criando diretório de download em: ${CONFIG.DOWNLOAD_DIR}`);
@@ -316,10 +97,6 @@ function setupDirectories() {
     }
 }
 
-/**
- * Launches Puppeteer browser and a new page.
- * @returns {Promise<{browser: import('puppeteer').Browser, page: import('puppeteer').Page}>}
- */
 async function launchBrowserAndPage() {
     console.log('Iniciando o navegador...');
     const browser = await puppeteer.launch({
@@ -327,94 +104,133 @@ async function launchBrowserAndPage() {
         args: ['--no-sandbox', '--disable-setuid-sandbox']
     });
     const page = await browser.newPage();
+    await page.setViewport({ width: 1400, height: 900 });
     return { browser, page };
 }
 
 /**
- * Navigates to the URL, configures downloads, scrolls, and takes a screenshot.
- * @param {import('puppeteer').Page} page - The Puppeteer page object.
+ * Abre o painel e lê, direto do app Streamlit, as tabelas que ele recebe (formato Arrow)
+ * e o texto da aba Consolidado (cartões dos itens com pontos e exigência).
  */
-async function navigateAndPreparePage(page) {
-    const client = await page.target().createCDPSession();
-    await client.send('Page.setDownloadBehavior', {
-        behavior: 'allow',
-        downloadPath: CONFIG.DOWNLOAD_DIR
-    });
-
+async function extrairDadosPainel(page) {
     console.log('Navegando para a URL:', CONFIG.URL);
     await page.goto(CONFIG.URL, { waitUntil: 'networkidle2', timeout: CONFIG.PAGE_TIMEOUT });
 
-    await autoScroll(page);
-
-    // Selecionar "Estadual" no filtro "Ramo"
-    await selectRamoEstadual(page);
+    console.log('Aguardando as tabelas do painel...');
+    await page.waitForFunction(
+        () => document.querySelector('[data-testid="stMain"]')?.innerText.includes('Situação dos tribunais em cada item')
+            && document.querySelectorAll('[data-testid="stDataFrame"]').length >= 3,
+        { timeout: CONFIG.PAGE_TIMEOUT }
+    );
+    // Espera a quantidade de tabelas parar de crescer
+    let anterior = -1;
+    for (let i = 0; i < 20; i++) {
+        const atual = await page.evaluate(() => document.querySelectorAll('[data-testid="stDataFrame"]').length);
+        if (atual === anterior) break;
+        anterior = atual;
+        await sleep(2000);
+    }
+    console.log(`${anterior} tabelas carregadas.`);
 
     console.log('Tirando captura de tela inicial...');
     await page.screenshot({ path: path.join(CONFIG.DOWNLOAD_DIR, 'screenshot_initial_load.png'), fullPage: true });
+
+    return page.evaluate(() => {
+        const fiber = el => el[Object.keys(el).find(k => k.startsWith('__reactFiber'))];
+        const b64 = u => {
+            let s = '';
+            for (let i = 0; i < u.length; i += 8192) s += String.fromCharCode.apply(null, u.subarray(i, i + 8192));
+            return btoa(s);
+        };
+        const tabelas = [...document.querySelectorAll('[data-testid="stDataFrame"]')].map(el => {
+            let f = fiber(el);
+            for (let d = 0; f && d < 10; d++, f = f.return) {
+                const dados = f.memoizedProps?.element?.arrowData?.data;
+                if (dados) return b64(dados);
+            }
+            return null;
+        }).filter(Boolean);
+        return { texto: document.querySelector('[data-testid="stMain"]').innerText, tabelas };
+    });
 }
 
 /**
- * Waits for the table content and downloads the XLSX file.
- * @param {import('puppeteer').Page} page - The Puppeteer page object.
- * @returns {Promise<string>} - Path to the downloaded file.
+ * Monta a tabela longa Tribunal x Item (mesmas colunas da tabela antiga do painel Qlik).
  */
-async function downloadTableFile(page) {
-    console.log('Aguardando a seção da tabela...');
-    await page.waitForFunction(
-        (text) => document.querySelector('body')?.innerText.includes(text),
-        { timeout: CONFIG.PAGE_TIMEOUT },
-        CONFIG.TABLE_INDICATOR_TEXT
-    );
-    console.log('Seção da tabela encontrada!');
+function montarTabela({ texto, tabelas }) {
+    const decod = tabelas.map(arrowParaLinhas);
 
-    console.log(`Aguardando o botão de download "${CONFIG.DOWNLOAD_BUTTON_TEXT}"...`);
-    await page.waitForFunction(
-      (buttonSelector, spanSelector, buttonText) => {
-        const button = document.querySelector(buttonSelector);
-        if (!button) return false;
-        const span = button.querySelector(spanSelector);
-        return span && span.innerText.includes(buttonText);
-      },
-      { timeout: CONFIG.PAGE_TIMEOUT },
-      CONFIG.DOWNLOAD_BUTTON_SELECTOR,
-      CONFIG.DOWNLOAD_BUTTON_SPAN_SELECTOR,
-      CONFIG.DOWNLOAD_BUTTON_TEXT
-    );
+    const pontuacao = decod.find(t => t.colunas.includes('Pontos') && t.colunas.includes('Inciso I'));
+    const matriz = decod.find(t => t.colunas.includes('Tribunal') && t.colunas.some(c => /^(I|III|IV)( [a-z]\.\d+)?$/.test(c)));
+    const porItem = decod.filter(t => ['Tribunal', 'Percentual', 'Válidos', 'Total', 'Situação'].every(c => t.colunas.includes(c)));
+    if (!pontuacao || !matriz) throw new Error('Tabelas "Pontuação por tribunal" ou "Situação dos tribunais" não encontradas no painel.');
 
-    const downloadButton = await page.$(CONFIG.DOWNLOAD_BUTTON_SELECTOR);
-    if (!downloadButton) {
-      throw new Error(`Botão "${CONFIG.DOWNLOAD_BUTTON_TEXT}" não encontrado após espera.`);
+    // Cartões dos itens: código, pontos, nome, percentual geral (válidos de total) e exigência
+    const reCartao = /(?:^|\n)((?:III|IV|II|I)(?: [a-z]\.\d+)?)\n(\d+) pontos\n([^\n]+)\nPERCENTUAL GERAL\n[^\n]*\n([\d.]+) de ([\d.]+)[^\n]*\nExigência: ([^\n]+)/g;
+    const cartoes = [...texto.matchAll(reCartao)].map(m => ({
+        codigo: m[1], pontos: Number(m[2]), nome: m[3].trim(),
+        validos: parseNumeroBR(m[4]), total: parseNumeroBR(m[5]), exigencia: m[6].trim()
+    }));
+    const itens = matriz.colunas.filter(c => c !== 'Tribunal');
+    const semCartao = itens.filter(c => !cartoes.some(k => k.codigo === c));
+    if (semCartao.length) throw new Error(`Itens sem cartão de pontos no painel: ${semCartao.join(', ')}`);
+
+    // Liga cada tabela "Válidos e total de cada tribunal" ao seu item pela soma de válidos/total do cartão
+    const tabelaDoItem = {};
+    const naoLigadas = [];
+    for (const t of porItem) {
+        const somaV = t.linhas.reduce((s, r) => s + (Number(r['Válidos']) || 0), 0);
+        const somaT = t.linhas.reduce((s, r) => s + (Number(r['Total']) || 0), 0);
+        const cartao = cartoes.find(k => k.validos === somaV && k.total === somaT && !tabelaDoItem[k.codigo]);
+        if (cartao) tabelaDoItem[cartao.codigo] = t;
+        else naoLigadas.push(t);
     }
+    // Reserva: liga pela ordem as que sobraram, nos itens com dados ainda sem tabela
+    for (const k of cartoes.filter(k => k.total > 0 && !tabelaDoItem[k.codigo])) {
+        if (naoLigadas.length) tabelaDoItem[k.codigo] = naoLigadas.shift();
+    }
+    console.log(`Tabelas por item ligadas: ${Object.keys(tabelaDoItem).length} de ${cartoes.filter(k => k.total > 0).length} itens com dados.`);
 
-    console.log(`Botão "${CONFIG.DOWNLOAD_BUTTON_TEXT}" encontrado! Clicando...`);
-    await downloadButton.click();
+    const ramoDe = new Map(pontuacao.linhas.map(r => [r['Tribunal'], r['Ramo']]));
+    const pontosSite = new Map(pontuacao.linhas.map(r => [r['Tribunal'], r['Pontos']]));
 
-    // Wait for the file to be downloaded
-    let downloadedFile = null;
-    console.log(`Verificando o diretório de downloads (${CONFIG.DOWNLOAD_DIR}) por novos arquivos .xlsx...`);
-    const startTime = Date.now();
-    while (Date.now() - startTime < CONFIG.DOWNLOAD_TIMEOUT_MS) {
-        const files = fs.readdirSync(CONFIG.DOWNLOAD_DIR)
-            .filter(f => f.endsWith('.xlsx') && !f.startsWith('prev_tabela') && f !== path.basename(CONFIG.XLSX_PATH) && !f.includes(`PrêmioGeral-`) && !f.includes(`PrêmioTJMT-`));
-
-        if (files.length > 0) {
-            const foundFile = files.map(f => ({ name: f, time: fs.statSync(path.join(CONFIG.DOWNLOAD_DIR, f)).mtimeMs }))
-                                   .sort((a, b) => b.time - a.time)[0].name;
-            downloadedFile = path.join(CONFIG.DOWNLOAD_DIR, foundFile);
-            console.log('Arquivo baixado detectado:', downloadedFile);
-            break;
+    const linhas = [];
+    for (const linhaMatriz of matriz.linhas) {
+        const tribunal = linhaMatriz['Tribunal'];
+        if (ramoDe.get(tribunal) !== CONFIG.RAMO) continue;
+        for (const codigo of itens) {
+            const cartao = cartoes.find(k => k.codigo === codigo);
+            const situacao = linhaMatriz[codigo];
+            const detalhe = tabelaDoItem[codigo]?.linhas.find(r => r['Tribunal'] === tribunal);
+            const percentual = detalhe?.['Percentual'];
+            linhas.push({
+                'Tribunal': tribunal,
+                'Artigo': CONFIG.ARTIGO,
+                'Alínea': codigo.split(' ')[0],
+                'Requisito': `${CONFIG.ARTIGO}) ${codigo} - ${cartao.nome}`,
+                'Resultado Referência': cartao.exigencia,
+                'Valor': cartao.pontos,
+                'Resultado': percentual && percentual !== '—' ? percentual : (SITUACOES[situacao] || situacao),
+                'Pontuação': situacao === 'atende' ? cartao.pontos : 0,
+                'Situação': SITUACOES[situacao] || situacao,
+                'Válidos': detalhe?.['Válidos'] ?? '',
+                'Inconsistentes': detalhe?.['Inconsistentes'] ?? '',
+                'Total': detalhe?.['Total'] ?? ''
+            });
         }
-        await sleep(CONFIG.DOWNLOAD_CHECK_INTERVAL_MS);
     }
 
-    if (!downloadedFile) {
-        throw new Error('Arquivo .xlsx não foi baixado ou não foi detectado no tempo esperado.');
+    // Conferência: soma dos pontos por item tem de bater com o total do painel
+    const somaPorTribunal = new Map();
+    for (const r of linhas) somaPorTribunal.set(r['Tribunal'], (somaPorTribunal.get(r['Tribunal']) || 0) + r['Pontuação']);
+    const divergentes = [...somaPorTribunal].filter(([t, s]) => s !== pontosSite.get(t));
+    if (divergentes.length) {
+        console.warn('⚠️ Pontuação calculada diferente da do painel:', divergentes.map(([t, s]) => `${t} ${s} x ${pontosSite.get(t)}`).join('; '));
+    } else {
+        console.log(`✅ Pontuação conferida com o painel (${somaPorTribunal.size} tribunais).`);
     }
-    
-    // Rename the generically downloaded file to our standard "tabela_atual.xlsx"
-    fs.renameSync(downloadedFile, CONFIG.XLSX_PATH);
-    console.log(`Arquivo renomeado para: ${CONFIG.XLSX_PATH}`);
-    return CONFIG.XLSX_PATH;
+
+    return linhas;
 }
 
 
@@ -422,90 +238,55 @@ async function downloadTableFile(page) {
 
 /**
  * Compares current data with previous data to find differences.
- * @param {Array<Object>} currentData - The current dataset.
- * @param {Array<Object>} previousData - The previous dataset.
- * @returns {Array<Object>} - An array of differences.
  */
 function findDifferences(currentData, previousData) {
     console.log('Comparando dados atuais e anteriores...');
     const differences = [];
     const currentMap = toMapByKey(currentData, CONFIG.KEY_COLUMNS_FOR_DIFF);
     const previousMap = toMapByKey(previousData, CONFIG.KEY_COLUMNS_FOR_DIFF);
+    const linhaDif = (ant, atual) => {
+        const pontAnt = typeof ant?.['Pontuação'] === 'number' ? ant['Pontuação'] : null;
+        const pontAtual = typeof atual?.['Pontuação'] === 'number' ? atual['Pontuação'] : null;
+        return {
+            'Tribunal (Ant)': ant ? ant['Tribunal'] : 'Não encontrado',
+            'Requisito (Ant)': ant ? ant['Requisito'] : 'Não encontrado',
+            'Situação (Ant)': ant ? ant['Situação'] : 'Não encontrado',
+            'Resultado (Ant)': ant ? ant['Resultado'] : 'Não encontrado',
+            'Pontuação (Ant)': ant ? ant['Pontuação'] : 'Não encontrado',
+            'Tribunal (Atual)': atual ? atual['Tribunal'] : 'Não encontrado',
+            'Requisito (Atual)': atual ? atual['Requisito'] : 'Não encontrado',
+            'Situação (Atual)': atual ? atual['Situação'] : 'Não encontrado',
+            'Resultado (Atual)': atual ? atual['Resultado'] : 'Não encontrado',
+            'Pontuação (Atual)': atual ? atual['Pontuação'] : 'Não encontrado',
+            'Diferença': (pontAtual ?? 0) - (pontAnt ?? 0),
+        };
+    };
 
-    // Check for changes and deletions
+    // Alterações e exclusões
     for (const [key, prevRow] of previousMap.entries()) {
         const currentRow = currentMap.get(key);
-        if (currentRow) {
-            // Check if specified value columns have changed
-            const hasChanged = CONFIG.VALUE_COLUMNS_FOR_DIFF.some(col => prevRow[col] !== currentRow[col]);
-            if (hasChanged) {
-                const pontAnt = typeof prevRow['Pontuação'] === 'number' ? prevRow['Pontuação'] : null;
-                const pontAtual = typeof currentRow['Pontuação'] === 'number' ? currentRow['Pontuação'] : null;
-                const diferenca = (pontAnt !== null && pontAtual !== null) ? pontAtual - pontAnt : '';
-                differences.push({
-                    'Tribunal (Ant)': prevRow['Tribunal'],
-                    'Requisito (Ant)': prevRow['Requisito'],
-                    'Resultado (Ant)': prevRow['Resultado'],
-                    'Pontuação (Ant)': prevRow['Pontuação'],
-                    'Tribunal (Atual)': currentRow['Tribunal'],
-                    'Requisito (Atual)': currentRow['Requisito'],
-                    'Resultado (Atual)': currentRow['Resultado'],
-                    'Pontuação (Atual)': currentRow['Pontuação'],
-                    'Diferença': diferenca,
-                });
-            }
-        } else {
-            differences.push({
-                'Tribunal (Ant)': prevRow['Tribunal'],
-                'Requisito (Ant)': prevRow['Requisito'],
-                'Resultado (Ant)': prevRow['Resultado'],
-                'Pontuação (Ant)': prevRow['Pontuação'],
-                'Tribunal (Atual)': 'Não encontrado',
-                'Requisito (Atual)': 'Não encontrado',
-                'Resultado (Atual)': 'Não encontrado',
-                'Pontuação (Atual)': 'Não encontrado',
-                'Diferença': typeof prevRow['Pontuação'] === 'number' ? -prevRow['Pontuação'] : '',
-            });
-        }
+        if (!currentRow) differences.push(linhaDif(prevRow, null));
+        else if (CONFIG.VALUE_COLUMNS_FOR_DIFF.some(col => prevRow[col] !== currentRow[col])) differences.push(linhaDif(prevRow, currentRow));
     }
-
-    // Check for additions
+    // Inclusões
     for (const [key, currentRow] of currentMap.entries()) {
-        if (!previousMap.has(key)) {
-            differences.push({
-                'Tribunal (Ant)': 'Não encontrado',
-                'Requisito (Ant)': 'Não encontrado',
-                'Resultado (Ant)': 'Não encontrado',
-                'Pontuação (Ant)': 'Não encontrado',
-                'Tribunal (Atual)': currentRow['Tribunal'],
-                'Requisito (Atual)': currentRow['Requisito'],
-                'Resultado (Atual)': currentRow['Resultado'],
-                'Pontuação (Atual)': currentRow['Pontuação'],
-                'Diferença': typeof currentRow['Pontuação'] === 'number' ? currentRow['Pontuação'] : '',
-            });
-        }
+        if (!previousMap.has(key)) differences.push(linhaDif(null, currentRow));
     }
     return differences;
 }
 
 /**
  * Handles the case where differences are found: saves reports and updates files.
- * @param {Array<Object>} differences - The array of differences.
- * @param {Array<Object>} currentData - The current full dataset.
  */
 function handleDetectedDifferences(differences, currentData, previousData) {
     console.log('💾 Diferenças detectadas. Salvando relatórios...');
 
-    // Save general differences
     writeXlsxFile(CONFIG.DIFF_XLSX_PATH, differences, 'Diferenças');
     console.log(`Relatório de diferenças gerais salvo em: ${CONFIG.DIFF_XLSX_PATH}`);
 
-    // Filter and save TJMT specific differences
     const tjmtDifferences = differences.filter(d =>
-        (d['Tribunal (Ant)'] === CONFIG.TJMT_IDENTIFIER && d['Tribunal (Ant)'] !== 'Não encontrado') ||
-        (d['Tribunal (Atual)'] === CONFIG.TJMT_IDENTIFIER && d['Tribunal (Atual)'] !== 'Não encontrado')
+        d['Tribunal (Ant)'] === CONFIG.TJMT_IDENTIFIER || d['Tribunal (Atual)'] === CONFIG.TJMT_IDENTIFIER
     );
-
     if (tjmtDifferences.length > 0) {
         writeXlsxFile(CONFIG.DIFF_TJMT_PATH, tjmtDifferences, 'TJMT');
         console.log(`Relatório de diferenças TJMT salvo em: ${CONFIG.DIFF_TJMT_PATH}`);
@@ -513,11 +294,9 @@ function handleDetectedDifferences(differences, currentData, previousData) {
         console.log('Nenhuma diferença específica do TJMT encontrada.');
     }
 
-    // Save a copy of the current full table (dated)
     fs.copyFileSync(CONFIG.XLSX_PATH, CONFIG.GERAL_XLSX_PATH);
     console.log(`Cópia geral da tabela atual (com data) salva em: ${CONFIG.GERAL_XLSX_PATH}`);
 
-    // Filter and save TJMT specific data from the current table (dated)
     const tjmtCurrentData = currentData.filter(row => row['Tribunal'] === CONFIG.TJMT_IDENTIFIER);
     if (tjmtCurrentData.length > 0) {
         writeXlsxFile(CONFIG.TJMT_XLSX_PATH, tjmtCurrentData, 'TJMT');
@@ -526,14 +305,11 @@ function handleDetectedDifferences(differences, currentData, previousData) {
         console.log('Nenhum dado do TJMT encontrado na tabela atual para salvar separadamente.');
     }
 
-    // Update the previous file to the current one for the next run
     fs.copyFileSync(CONFIG.XLSX_PATH, CONFIG.PREV_XLSX_PATH);
     console.log(`Arquivo base para comparação futura atualizado: ${CONFIG.PREV_XLSX_PATH}`);
 
-    // Create a flag file indicating changes
     fs.writeFileSync(CONFIG.FLAG_FILE, 'HAS_CHANGES=1');
     console.log(`🚩 Arquivo de flag criado/atualizado: ${CONFIG.FLAG_FILE}`);
-    // Generate ranking report for tribunais médios
     generateRankingHtml(currentData, previousData);
 
     console.log('✅ Diferenças detectadas e salvas.');
@@ -596,7 +372,7 @@ function generateRankingHtml(currentData, previousData) {
         return `<tr class="${isTJMT ? 'highlight' : ''}"><td class="rank">#${r.rankAtual}</td><td class="trib-name">${r.trib}${badge}</td><td class="score-col"><div class="bar-wrap"><div class="bar-bg"><div class="bar-ant" style="width:${barPctAnt}%"></div><div class="bar-atual" style="width:${barPct}%"></div></div><span class="score-val">${r.atual}</span></div></td><td class="prev-score">${r.ant}</td><td class="diff-col" style="color:${diffColor}">${diffSign}${r.diff}</td><td class="rank-move" style="color:${rankMoveColor}">${rankMoveIcon} ${Math.abs(r.rankDiff) > 0 ? Math.abs(r.rankDiff) : ''}</td><td class="prev-rank">#${r.rankAnt}</td></tr>`;
     }).join('');
 
-    const html = '<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Ranking Tribunais Medios CNJ</title><link href="https://fonts.googleapis.com/css2?family=DM+Serif+Display:ital@0;1&family=DM+Mono:wght@400;500&family=DM+Sans:wght@300;400;500;600&display=swap" rel="stylesheet"><style>:root{--bg:#0d1117;--surface:#161b22;--surface2:#1c2330;--border:#30363d;--text:#e6edf3;--muted:#8b949e;--gain:#3fb950;--loss:#f85149;--accent:#58a6ff;--tjmt:#e3b341}*{box-sizing:border-box;margin:0;padding:0}body{background:var(--bg);color:var(--text);font-family:\'DM Sans\',sans-serif;font-size:14px}body::before{content:\'\';position:fixed;inset:0;background:radial-gradient(ellipse 80% 50% at 20% 10%,rgba(88,166,255,.04) 0%,transparent 60%),radial-gradient(ellipse 60% 40% at 80% 90%,rgba(63,185,80,.03) 0%,transparent 60%);pointer-events:none;z-index:0}.container{max-width:900px;margin:0 auto;padding:48px 24px 80px;position:relative;z-index:1}.header{margin-bottom:40px;border-bottom:1px solid var(--border);padding-bottom:28px}.header-label{font-family:\'DM Mono\',monospace;font-size:11px;letter-spacing:.12em;color:var(--muted);text-transform:uppercase;margin-bottom:8px}.header h1{font-family:\'DM Serif Display\',serif;font-size:32px;font-weight:400;line-height:1.2;margin-bottom:6px}.header h1 span{color:var(--accent);font-style:italic}.header-sub{color:var(--muted);font-size:13px;font-weight:300}table{width:100%;border-collapse:collapse}thead tr{border-bottom:2px solid var(--border)}th{font-family:\'DM Mono\',monospace;font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);padding:10px 14px;text-align:left;font-weight:500}td{padding:12px 14px;border-bottom:1px solid var(--border);vertical-align:middle}tr.highlight{background:rgba(227,179,65,.06)}tr.highlight td{border-bottom-color:rgba(227,179,65,.2)}.rank{font-family:\'DM Serif Display\',serif;font-size:22px;color:var(--muted);width:48px}tr.highlight .rank{color:var(--tjmt)}.trib-name{font-weight:600;font-size:15px;white-space:nowrap}.badge-tjmt{background:rgba(227,179,65,.15);border:1px solid rgba(227,179,65,.4);color:var(--tjmt);font-size:9px;font-family:\'DM Mono\',monospace;padding:1px 7px;border-radius:10px;vertical-align:middle;margin-left:6px;letter-spacing:.05em;text-transform:uppercase}.score-col{width:240px}.bar-wrap{display:flex;align-items:center;gap:10px}.bar-bg{flex:1;height:6px;background:var(--surface2);border-radius:3px;position:relative;overflow:hidden}.bar-ant{position:absolute;top:0;left:0;height:100%;background:var(--border);border-radius:3px}.bar-atual{position:absolute;top:0;left:0;height:100%;background:linear-gradient(90deg,#388bfd,#58a6ff);border-radius:3px}tr.highlight .bar-atual{background:linear-gradient(90deg,#c99a2e,var(--tjmt))}.score-val{font-family:\'DM Serif Display\',serif;font-size:20px;white-space:nowrap;min-width:38px}.prev-score{font-family:\'DM Mono\',monospace;font-size:12px;color:var(--muted)}.diff-col{font-family:\'DM Serif Display\',serif;font-size:18px}.rank-move{font-family:\'DM Mono\',monospace;font-size:12px;white-space:nowrap}.prev-rank{font-family:\'DM Mono\',monospace;font-size:11px;color:var(--muted)}.legend{display:flex;gap:20px;margin-top:24px;padding-top:20px;border-top:1px solid var(--border)}.legend-item{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted);font-family:\'DM Mono\',monospace}.legend-bar{width:24px;height:5px;border-radius:2px}.footer{border-top:1px solid var(--border);margin-top:40px;padding-top:20px;display:flex;justify-content:space-between;color:var(--muted);font-size:11px;font-family:\'DM Mono\',monospace}</style></head><body><div class="container"><div class="header"><div class="header-label">Premio CNJ de Qualidade - Tribunais Medios</div><h1>Ranking <span>Comparativo</span></h1><div class="header-sub">Pontuacao anterior vs. atual · 9 tribunais · gerado em ' + dateStr + '</div></div><table><thead><tr><th>Pos.</th><th>Tribunal</th><th>Pontuacao Atual</th><th>Anterior</th><th>&#916; Pts</th><th>Mov.</th><th>Pos. Ant.</th></tr></thead><tbody>' + rows + '</tbody></table><div class="legend"><div class="legend-item"><div class="legend-bar" style="background:#30363d"></div> Pontuacao anterior</div><div class="legend-item"><div class="legend-bar" style="background:#58a6ff"></div> Pontuacao atual</div></div><div class="footer"><span>CNJ · Premio Gestao e Qualidade · Tribunais Medios</span><span>' + dateStr + '</span></div></div></body></html>';
+    const html = '<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Ranking Tribunais Medios CNJ</title><link href="https://fonts.googleapis.com/css2?family=DM+Serif+Display:ital@0;1&family=DM+Mono:wght@400;500&family=DM+Sans:wght@300;400;500;600&display=swap" rel="stylesheet"><style>:root{--bg:#0d1117;--surface:#161b22;--surface2:#1c2330;--border:#30363d;--text:#e6edf3;--muted:#8b949e;--gain:#3fb950;--loss:#f85149;--accent:#58a6ff;--tjmt:#e3b341}*{box-sizing:border-box;margin:0;padding:0}body{background:var(--bg);color:var(--text);font-family:\'DM Sans\',sans-serif;font-size:14px}body::before{content:\'\';position:fixed;inset:0;background:radial-gradient(ellipse 80% 50% at 20% 10%,rgba(88,166,255,.04) 0%,transparent 60%),radial-gradient(ellipse 60% 40% at 80% 90%,rgba(63,185,80,.03) 0%,transparent 60%);pointer-events:none;z-index:0}.container{max-width:900px;margin:0 auto;padding:48px 24px 80px;position:relative;z-index:1}.header{margin-bottom:40px;border-bottom:1px solid var(--border);padding-bottom:28px}.header-label{font-family:\'DM Mono\',monospace;font-size:11px;letter-spacing:.12em;color:var(--muted);text-transform:uppercase;margin-bottom:8px}.header h1{font-family:\'DM Serif Display\',serif;font-size:32px;font-weight:400;line-height:1.2;margin-bottom:6px}.header h1 span{color:var(--accent);font-style:italic}.header-sub{color:var(--muted);font-size:13px;font-weight:300}table{width:100%;border-collapse:collapse}thead tr{border-bottom:2px solid var(--border)}th{font-family:\'DM Mono\',monospace;font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);padding:10px 14px;text-align:left;font-weight:500}td{padding:12px 14px;border-bottom:1px solid var(--border);vertical-align:middle}tr.highlight{background:rgba(227,179,65,.06)}tr.highlight td{border-bottom-color:rgba(227,179,65,.2)}.rank{font-family:\'DM Serif Display\',serif;font-size:22px;color:var(--muted);width:48px}tr.highlight .rank{color:var(--tjmt)}.trib-name{font-weight:600;font-size:15px;white-space:nowrap}.badge-tjmt{background:rgba(227,179,65,.15);border:1px solid rgba(227,179,65,.4);color:var(--tjmt);font-size:9px;font-family:\'DM Mono\',monospace;padding:1px 7px;border-radius:10px;vertical-align:middle;margin-left:6px;letter-spacing:.05em;text-transform:uppercase}.score-col{width:240px}.bar-wrap{display:flex;align-items:center;gap:10px}.bar-bg{flex:1;height:6px;background:var(--surface2);border-radius:3px;position:relative;overflow:hidden}.bar-ant{position:absolute;top:0;left:0;height:100%;background:var(--border);border-radius:3px}.bar-atual{position:absolute;top:0;left:0;height:100%;background:linear-gradient(90deg,#388bfd,#58a6ff);border-radius:3px}tr.highlight .bar-atual{background:linear-gradient(90deg,#c99a2e,var(--tjmt))}.score-val{font-family:\'DM Serif Display\',serif;font-size:20px;white-space:nowrap;min-width:38px}.prev-score{font-family:\'DM Mono\',monospace;font-size:12px;color:var(--muted)}.diff-col{font-family:\'DM Serif Display\',serif;font-size:18px}.rank-move{font-family:\'DM Mono\',monospace;font-size:12px;white-space:nowrap}.prev-rank{font-family:\'DM Mono\',monospace;font-size:11px;color:var(--muted)}.legend{display:flex;gap:20px;margin-top:24px;padding-top:20px;border-top:1px solid var(--border)}.legend-item{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted);font-family:\'DM Mono\',monospace}.legend-bar{width:24px;height:5px;border-radius:2px}.footer{border-top:1px solid var(--border);margin-top:40px;padding-top:20px;display:flex;justify-content:space-between;color:var(--muted);font-size:11px;font-family:\'DM Mono\',monospace}</style></head><body><div class="container"><div class="header"><div class="header-label">Premio CNJ de Qualidade - Tribunais Medios</div><h1>Ranking <span>Comparativo</span></h1><div class="header-sub">Pontuacao anterior vs. atual · 9 tribunais · gerado em ' + dateStr + '</div></div><table><thead><tr><th>Pos.</th><th>Tribunal</th><th>Pontuacao Atual</th><th>Anterior</th><th>&#916; Pts</th><th>Mov.</th><th>Pos. Ant.</th></tr></thead><tbody>' + rows + '</tbody></table><div class="legend"><div class="legend-item"><div class="legend-bar" style="background:#30363d"></div> Pontuacao anterior</div><div class="legend-item"><div class="legend-bar" style="background:#58a6ff"></div> Pontuacao atual</div></div><div class="footer"><span>CNJ · Premio CNJ de Qualidade · Tribunais Medios</span><span>' + dateStr + '</span></div></div></body></html>';
 
     fs.writeFileSync(CONFIG.RANKING_JSON_PATH, JSON.stringify(rankingData, null, 2), 'utf8');
     console.log('Ranking JSON salvo em: ' + CONFIG.RANKING_JSON_PATH);
@@ -612,32 +388,34 @@ function generateRankingHtml(currentData, previousData) {
         setupDirectories();
 
         console.log('Verificando arquivo anterior para comparação...');
-        console.log('Caminho do arquivo anterior:', CONFIG.PREV_XLSX_PATH);
-        const hasPrevFile = fs.existsSync(CONFIG.PREV_XLSX_PATH);
+        let hasPrevFile = fs.existsSync(CONFIG.PREV_XLSX_PATH);
         console.log('Arquivo anterior existe?', hasPrevFile ? 'Sim' : 'Não');
 
         const { browser: b, page } = await launchBrowserAndPage();
         browser = b;
 
-        await navigateAndPreparePage(page);
-        const downloadedFilePath = await downloadTableFile(page);
+        const dadosPainel = await extrairDadosPainel(page);
+        const currentData = montarTabela(dadosPainel);
+        console.log(`Tabela montada: ${currentData.length} linhas (${CONFIG.RAMO}).`);
+        if (currentData.length === 0) throw new Error('Nenhuma linha extraída do painel.');
+        writeXlsxFile(CONFIG.XLSX_PATH, currentData, 'Prêmio');
 
-        console.log('Lendo dados da tabela baixada...');
-        const currentData = readXlsxSheet(downloadedFilePath);
+        let previousData = [];
+        if (hasPrevFile) {
+            previousData = readXlsxSheet(CONFIG.PREV_XLSX_PATH);
+            // Base do painel antigo (Qlik, outros requisitos): recomeça a comparação do zero
+            const chavesAtuais = new Set(currentData.map(r => r['Requisito']));
+            if (!previousData.some(r => chavesAtuais.has(r['Requisito']))) {
+                console.log('📥 Arquivo anterior é de outro painel (sem requisitos em comum); será substituído.');
+                hasPrevFile = false;
+            }
+        }
 
         if (!hasPrevFile) {
-            console.log('📥 Primeira execução ou arquivo anterior não encontrado.');
-            console.log('Salvando arquivo baixado como base para comparações futuras.');
-            fs.copyFileSync(downloadedFilePath, CONFIG.PREV_XLSX_PATH);
-            console.log(`Arquivo base salvo em: ${CONFIG.PREV_XLSX_PATH}`);
+            console.log('Salvando tabela atual como base para comparações futuras.');
+            fs.copyFileSync(CONFIG.XLSX_PATH, CONFIG.PREV_XLSX_PATH);
         } else {
-            console.log('Lendo dados da tabela anterior...');
-            console.log('🔍 Caminho absoluto do arquivo anterior:', path.resolve(CONFIG.PREV_XLSX_PATH));
-            console.log('📂 Conteúdo do diretório de downloads:', fs.readdirSync(CONFIG.DOWNLOAD_DIR).join(', '));
-            const previousData = readXlsxSheet(CONFIG.PREV_XLSX_PATH);
-
             const differences = findDifferences(currentData, previousData);
-
             if (differences.length > 0) {
                 handleDetectedDifferences(differences, currentData, previousData);
             } else {

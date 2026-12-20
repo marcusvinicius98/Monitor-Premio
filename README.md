@@ -1,6 +1,6 @@
 # Monitor de Alterações do Painel CNJ
 
-Este projeto monitora alterações no painel do CNJ e envia notificações via Telegram quando detecta mudanças.
+Este projeto monitora alterações no [Painel de Saneamento do Prêmio CNJ de Qualidade 2027](https://premio-cnj-de-qualidade.cnj.jus.br/saneamento/) (Art. 12, Justiça Estadual) e envia notificações via Telegram quando detecta mudanças.
 
 ## Configuração
 
@@ -12,7 +12,7 @@ Este projeto monitora alterações no painel do CNJ e envia notificações via T
 ## Como funciona
 
 - O workflow é executado a cada 30 minutos
-- O script baixa o conteúdo da página e compara com a versão anterior
+- O script abre o painel (app Streamlit), lê as tabelas que o app recebe (pontuação, situação de cada item e válidos/total por tribunal) e compara com a versão anterior
 - Se houver alterações, envia uma notificação via Telegram
 
 - 
